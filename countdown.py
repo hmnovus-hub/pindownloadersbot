@@ -16,7 +16,7 @@ from aiogram import Bot
 from aiogram.types import FSInputFile, InputMediaVideo, Message
 
 TARGET = date(2027, 2, 1)
-SEND_AT = time(7)
+DELIVERY_SLOTS = {"07:00": time(7), "07:12": time(7, 12), "18:52": time(18, 52)}
 MOSCOW = ZoneInfo("Europe/Moscow")
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ASSETS = Path("/etc/secrets/countdown-videos.b64")
@@ -75,7 +75,7 @@ class Countdown:
         self.assets = assets
         self.second_source_file_id = second_source_file_id
         self.lock = asyncio.Lock()
-        self.last_sent: date | None = None
+        self.sent_slots: set[tuple[date, str]] = set()
 
     @classmethod
     def from_env(cls, bot: Bot) -> Countdown | None:
@@ -126,17 +126,23 @@ class Countdown:
         supplied = request.headers.get("Authorization", "")
         if not hmac.compare_digest(supplied.encode(), f"Bearer {self.secret}".encode()):
             return web.Response(status=403)
+        slot = request.query.get("slot", "07:00")
+        scheduled_time = DELIVERY_SLOTS.get(slot)
+        if scheduled_time is None:
+            return web.Response(status=400)
         async with self.lock:
             now = datetime.now(MOSCOW)
-            if now.date() > TARGET or self.last_sent == now.date():
+            today = now.date()
+            delivery = (today, slot)
+            if today > TARGET or delivery in self.sent_slots:
                 return web.Response(status=204)
-            if now.time() < SEND_AT:
+            if now.time() < scheduled_time:
                 return web.Response(status=409)
             try:
-                await self.send(now.date())
+                await self.send(today)
             except Exception:
                 logging.exception("Daily countdown failed")
                 return web.Response(status=503)
-            self.last_sent = now.date()
-            logging.info("Both countdown videos sent for %s", self.last_sent)
+            self.sent_slots.add(delivery)
+            logging.info("Both countdown videos sent for %s %s Moscow time", today, slot)
             return web.Response(status=204)
