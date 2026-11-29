@@ -29,7 +29,9 @@ def day_word(days: int) -> str:
     return {1: "день", 2: "дня", 3: "дня", 4: "дня"}.get(days % 10, "дней")
 
 
-def render_assets(assets: Path, directory: Path, today: date) -> list[Path]:
+def render_assets(
+    assets: Path, directory: Path, today: date, second_source: Path | None = None
+) -> list[Path]:
     sources = assets.read_bytes().splitlines()
     if len(sources) != VIDEO_COUNT:
         raise ValueError("Требуются два исходных ролика")
@@ -45,12 +47,17 @@ def render_assets(assets: Path, directory: Path, today: date) -> list[Path]:
     for index, source in enumerate(sources, start=1):
         template = directory / f"template-{index}.mp4"
         output = directory / f"countdown-{index}.mp4"
-        template.write_bytes(base64.b64decode(source, validate=True))
+        if index == 2 and second_source is not None:
+            template = second_source
+            preset, quality = "superfast", "17"
+        else:
+            template.write_bytes(base64.b64decode(source, validate=True))
+            preset, quality = "ultrafast", "21"
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-i", str(template),
             "-map", "0:v:0", "-map", "0:a:0", "-filter_threads", "1",
-            "-vf", overlay, "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
-            "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "copy",
+            "-vf", overlay, "-c:v", "libx264", "-preset", preset, "-threads", "1",
+            "-crf", quality, "-pix_fmt", "yuv420p", "-c:a", "copy",
             "-movflags", "+faststart", str(output),
         ], check=True, timeout=120)
         videos.append(output)
@@ -58,11 +65,15 @@ def render_assets(assets: Path, directory: Path, today: date) -> list[Path]:
 
 
 class Countdown:
-    def __init__(self, bot: Bot, chat_id: int, secret: str, assets: Path) -> None:
+    def __init__(
+        self, bot: Bot, chat_id: int, secret: str, assets: Path,
+        second_source_file_id: str | None = None,
+    ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.secret = secret
         self.assets = assets
+        self.second_source_file_id = second_source_file_id
         self.lock = asyncio.Lock()
         self.last_sent: date | None = None
 
@@ -75,11 +86,18 @@ class Countdown:
         if not chat_id.isascii() or not chat_id.isdecimal() or not secret or not ASSETS.is_file():
             logging.warning("Countdown configuration incomplete; media downloading remains available")
             return None
-        return cls(bot, int(chat_id), secret, ASSETS)
+        return cls(
+            bot, int(chat_id), secret, ASSETS, os.getenv("COUNTDOWN_SECOND_SOURCE_FILE_ID")
+        )
 
     async def send(self, today: date) -> None:
         with TemporaryDirectory(prefix="countdown-") as temp:
-            paths = await asyncio.to_thread(render_assets, self.assets, Path(temp), today)
+            directory = Path(temp)
+            second_source = None
+            if self.second_source_file_id:
+                second_source = directory / "second-source.mp4"
+                await self.bot.download(self.second_source_file_id, destination=second_source)
+            paths = await asyncio.to_thread(render_assets, self.assets, directory, today, second_source)
             days = max(0, (TARGET - today).days)
             caption = f"До 1 февраля — {days} {day_word(days)}." if days else "Февраль наступил ❄️"
             await self.bot.send_media_group(
